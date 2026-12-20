@@ -8,7 +8,7 @@ A Windows utility for Codex Desktop. When the last turn of a local conversation 
 
 1. Run a local task in [Codex Desktop](https://openai.com/codex/) on Windows and stay signed in.
 2. Install [Python 3.11 or later](https://www.python.org/downloads/windows/) with Tcl/Tk. No third-party Python dependencies are required.
-3. Extract the ZIP. Double-click `start.cmd` or run `py -3 -B monitor.py` from the extracted folder.
+3. Extract the ZIP. Double-click `start.cmd` or run `python -B monitor.py` from the extracted folder.
 4. Review the task list before clicking **开始监控** (Start monitoring). The confirmation enables automatic delivery for **all** matching conversations, including earlier interruptions. The pending-only filter changes the display, not the scope.
 
 Only enable monitoring for trusted projects. Resumed tasks consume your normal Codex allowance and may execute commands or modify files. Keep the computer awake and online. **暂停监控** (Pause) and closing the app stop new deliveries. Already queued or running work can still execute. Monitoring starts disabled on every launch.
@@ -28,4 +28,4 @@ Use the same account and data directory as Codex Desktop. Codex handles authenti
 
 ## Tests
 
-Run `py -3 -B -m unittest discover -s tests -v` on Windows. These tests use temporary files and mocked delivery. They do not send real messages.
+Run `python -B -m unittest discover -s tests -v` on Windows. These tests use temporary files and mocked delivery. They do not send real messages.

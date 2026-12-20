@@ -10,7 +10,7 @@ Windows 桌面端的 Codex 自动续跑助手。任务因额度用尽而中断�
 
 1. 在 Windows 上安装并登录 [Codex 桌面端](https://openai.com/codex/)，先运行一次本地任务。
 2. 安装 [Python 3.11 或更高版本](https://www.python.org/downloads/windows/)，保留 Tcl/Tk 组件。无需安装第三方 Python 包。
-3. 解压 ZIP，双击 `start.cmd`。也可在解压目录用 PowerShell 运行 `py -3 -B monitor.py`。
+3. 解压 ZIP，双击 `start.cmd`。也可在解压目录用 PowerShell 运行 `python -B monitor.py`。
 4. 检查会话列表和两个额度窗口。确认所有待处理任务都可以继续后，点击「开始监控」，在弹窗中确认。看到「自动续跑中」才表示已启用。
 
 保持电脑唤醒并联网。可以最小化助手。暂停或关闭窗口会停止新的自动发送，已启动或已经入队的任务仍可能执行。每次打开助手都需要手动开启监控。
@@ -48,10 +48,10 @@ Windows 桌面端的 Codex 自动续跑助手。任务因额度用尽而中断�
 在 Windows 上从仓库根目录执行
 
 ~~~powershell
-py -3 -B -m unittest discover -s tests -v
+python -B -m unittest discover -s tests -v
 ~~~
 
-测试使用临时目录和模拟会话，不会向真实任务发送消息。首次运行失败时，可用 `py -3 -B monitor.py` 在终端查看报错。
+测试使用临时目录和模拟会话，不会向真实任务发送消息。首次运行失败时，可用 `python -B monitor.py` 在终端查看报错。
 
 ## 许可
 
