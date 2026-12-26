@@ -156,7 +156,7 @@ class ShutdownWatch:
         watched.update(
             i
             for group, _, state, _, i, key in rows
-            if group == 0 or key or state == "未见结束记录"
+            if (group == 0 and state != "已预约") or key or state == "未见结束记录"
         )
         self.session["watched"] = sorted(watched)
         now = time.monotonic()

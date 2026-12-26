@@ -13,6 +13,14 @@ A Windows utility for Codex Desktop. When the last turn of a local conversation 
 
 Only enable monitoring for trusted projects. Resumed tasks consume your normal Codex allowance and may execute commands or modify files. Keep the computer awake and online. **暂停监控** (Pause) and closing the app stop new deliveries. Already queued or running work can still execute. Monitoring starts disabled on every launch.
 
+## Resume a manually stopped turn after the next reset
+
+Select a conversation marked **已中断** with **可预约续跑** in the next-step column. Click **刷新后继续** and confirm the conversation. Repeat for other conversations if needed. Turn on **开始监控** and keep the window open. To see unselected interruptions, clear the pending-only filter.
+
+Manual stops are excluded by default. A reservation applies to the selected turn only. The monitor waits until at least 30 seconds after the five-hour deadline and checks for a new window, the same account, available weekly allowance and permission to use ordinary quota. An unreadable allowance never triggers a trial message. If delivery is uncertain, check the original conversation. The same reservation will not resend.
+
+Choose **取消预约** to cancel. Pausing retains reservations until you close the window. A new turn, another interruption, an account change, archiving the thread or an existing queued message invalidates the reservation. Messages already submitted cannot be recalled. Pending reservations block automatic shutdown.
+
 ## Five-hour reset alerts and optional messages
 
 Local alerts are on by default. Leave **5 小时额度刷新提醒** checked to hear a sound and see a popup after the monitor observes a rollover, even if the previous allowance was only partly used. The first reading establishes a baseline. Alerts work while auto-resume is off and send no messages.
@@ -35,7 +43,7 @@ While enabled, the app requests that Windows stay awake and allows the display t
 
 ## How it works
 
-- The monitor checks local session records about every 12 seconds. It looks for a structured `usage_limit_exceeded` error in the latest completed turn. It skips manually interrupted turns, unrelated errors and threads without their original session log.
+- The monitor checks local session records about every 12 seconds. It looks for a structured `usage_limit_exceeded` error in the latest completed turn. It skips unselected manual interruptions, unrelated errors and threads without their original session log.
 - It checks account limits via `account/rateLimits/read`. It waits for the latest known applicable reset plus 30 seconds. An explicit denial or a still-exhausted window blocks sending. If the lookup fails and no reset time is available, the first attempt waits an hour. Further attempts for the same turn are spaced at least an hour apart.
 - It rechecks the failed turn and the queue before delivery. It uses `codex exec resume` or, if Desktop owns the active writer, `codex queue`. A queued message does not prove that work resumed. Look for **继续** and a new turn in the original conversation. If a message remains queued for two minutes, open that conversation and check it before sending anything yourself.
 - Three technical failures pause that turn. After fixing the issue, select the row and click **解除暂停** (Clear pause).

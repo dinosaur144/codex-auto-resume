@@ -13,6 +13,7 @@ import threading
 import time
 import tkinter as tk
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from tkinter import messagebox, ttk
 
@@ -41,7 +42,7 @@ def quota():
         {
             "id": 1,
             "method": "initialize",
-            "params": {"clientInfo": {"name": "resume_monitor", "version": "1.5"}},
+            "params": {"clientInfo": {"name": "resume_monitor", "version": "1.6"}},
         },
         {"method": "initialized", "params": {}},
         {"id": 2, "method": "account/rateLimits/read", "params": {}},
@@ -129,17 +130,18 @@ def latest(path, size, mtime):
                             (stamp, retry_time(err["message"], stamp)),
                         )
                     return ("其他错误" if err else "已结束"), None, None
-                if t in (
-                    "task_started",
-                    "user_message",
-                    "turn_aborted",
-                    "turn_started",
-                ):
-                    return (
-                        ("已中断" if t == "turn_aborted" else "未见结束记录"),
-                        None,
-                        None,
+                if t == "turn_aborted":
+                    # Keep the automatic quota-error key empty for manual stops.
+                    turn = (
+                        p.get("turn_id") if p.get("reason") == "interrupted" else None
                     )
+                    return (
+                        "已中断",
+                        None,
+                        turn if isinstance(turn, str) and turn.strip() else None,
+                    )
+                if t in ("task_started", "user_message", "turn_started"):
+                    return "未见结束记录", None, None
     return "无任务", None, None
 
 
@@ -216,6 +218,7 @@ refresh = threading.Event()
 watch = None
 starter = None
 send_lock = threading.Lock()
+plans = {}
 
 
 def log(msg):
@@ -256,6 +259,112 @@ def queued(i):
         )
     finally:
         db.close()
+
+
+@dataclass
+class ManualResume:
+    turn: str
+    account: str
+    reset: int | None
+
+    def ready(self, snapshot, checked):
+        if snapshot is None or self.reset is None:
+            return False
+        account, used, end, allowed = snapshot
+        return (
+            account == self.account
+            and allowed
+            and used < 100
+            and checked >= self.reset + 30
+            and end > checked
+            and end >= self.reset + 90
+        )
+
+
+def manual_window(snapshot, now):
+    # An unused window can report a moving deadline five hours from every read.
+    _, used, end, _ = snapshot
+    if end > now and (used > 0 or end - now < five_hour.WINDOW - 90):
+        return end
+    return None
+
+
+def still_interrupted(i, turn):
+    return (
+        active.is_set()
+        and not refresh.is_set()
+        and not queued(i)
+        and any(r[0] == i and r[3] == "已中断" and r[5] == turn for r in scan())
+    )
+
+
+def drop_plan(i, plan, reason):
+    with send_lock:
+        if plans.get(i) is plan:
+            del plans[i]
+            log(f"{i[-8:]} 取消续跑预约 · {reason}")
+
+
+def schedule_manual(i, cwd, plan, snapshot, checked, jobs):
+    if queued(i):
+        drop_plan(i, plan, "已有排队消息")
+        return "已有排队消息", "不重复发送"
+    if snapshot is None:
+        return "已预约", "等待额度信息"
+    if snapshot[0] != plan.account:
+        drop_plan(i, plan, "登录账号已切换")
+        return "已中断", "账号已切换"
+    if plan.reset is None:
+        plan.reset = manual_window(snapshot, checked)
+    if not active.is_set():
+        return "已预约", "请开始监控"
+    if plan.reset is None:
+        return "已预约", "等待重置时间"
+    if checked < plan.reset + 30:
+        return "已预约", fmt(plan.reset + 30)
+    if not plan.ready(snapshot, checked):
+        return "已预约", "等待额度可用"
+    if time.time() - checked > 30:
+        refresh.set()
+        return "已预约", "正在复核额度"
+    if not still_interrupted(i, plan.turn):
+        return "已预约", "正在复核"
+    with send_lock:
+        if plans.get(i) is not plan or not active.is_set() or refresh.is_set():
+            return "已中断", "正在复核"
+        # One explicit selection authorizes a single delivery, even on timeout.
+        del plans[i]
+        jobs[i] = (launch(i, cwd), plan, cwd)
+    log(f"{i[-8:]} 额度已刷新，已尝试向预约的中断会话发送“继续”")
+    return "正在续跑", "已使用预约"
+
+
+def finish_manual(i, proc, plan, cwd, text):
+    if proc.args[1] == "queue":
+        log(
+            i[-8:]
+            + (
+                " 预约续跑已入队，等待新轮次"
+                if proc.returncode == 0
+                else " 预约入队失败，请检查原会话"
+            )
+        )
+        return
+    if not proc.returncode or "already has an active writer" not in text:
+        log(f"{i[-8:]} 预约续跑进程退出码 {proc.returncode}，本次预约不再重发")
+        return
+    checked = time.time()
+    if not (
+        still_interrupted(i, plan.turn)
+        and plan.ready(five_hour.inspect(quota()), checked)
+        and still_interrupted(i, plan.turn)
+    ):
+        log(i[-8:] + " 预约续跑条件已变化，未入队")
+        return
+    with send_lock:
+        if not active.is_set() or refresh.is_set():
+            return
+        return queue_process(i, "继续", cwd), plan, cwd
 
 
 def marker(i):
@@ -338,6 +447,8 @@ def finish(i, job):
             path.unlink()
         except PermissionError:
             log(i[-8:] + " 诊断文件被占用，将在下次尝试时覆盖")
+    if isinstance(key, ManualResume):
+        return finish_manual(i, proc, key, cwd, text)
     if isinstance(key, five_hour.Starter):
         if proc.args[1] == "queue":
             log(
@@ -440,6 +551,7 @@ def opening_allowed(owner):
     return (
         owner is starter
         and not refresh.is_set()
+        and owner.thread not in plans
         and (current_watch is None or current_watch.deadline is None)
         and not queued(owner.thread)
     )
@@ -464,23 +576,18 @@ def queue_opening(owner, cwd):
     with send_lock:
         if owner is not starter:
             return
-        proc = sp.Popen(
-            [
-                codex_exe(),
-                "queue",
-                "--thread",
-                owner.thread,
-                "--message",
-                owner.text,
-                "--resume",
-            ],
-            cwd=cwd,
-            stdin=sp.DEVNULL,
-            stdout=sp.DEVNULL,
-            stderr=sp.DEVNULL,
-            creationflags=sp.CREATE_NO_WINDOW,
-        )
-    return proc, owner, cwd
+        return queue_process(owner.thread, owner.text, cwd), owner, cwd
+
+
+def queue_process(i, text, cwd):
+    return sp.Popen(
+        [codex_exe(), "queue", "--thread", i, "--message", text, "--resume"],
+        cwd=cwd,
+        stdin=sp.DEVNULL,
+        stdout=sp.DEVNULL,
+        stderr=sp.DEVNULL,
+        creationflags=sp.CREATE_NO_WINDOW,
+    )
 
 
 def opening_sample(owner, response, rows, jobs):
@@ -490,7 +597,13 @@ def opening_sample(owner, response, rows, jobs):
         not target
         or target[4]
         or jobs
-        or (active.is_set() and any(r[4] for r in rows))
+        or (
+            active.is_set()
+            and (
+                any(p.reset is not None for p in list(plans.values()))
+                or any(r[4] for r in rows)
+            )
+        )
         or not opening_allowed(owner)
     )
     with send_lock:
@@ -518,6 +631,7 @@ def opening_sample(owner, response, rows, jobs):
 def worker():
     windows = []
     allowed = None
+    snapshot = None
     checked = nextcheck = 0
     jobs = {}
     offline = False
@@ -529,7 +643,7 @@ def worker():
             for i, job in list(jobs.items()):
                 if job[0].poll() is not None:
                     del jobs[i]
-                    if isinstance(job[1], five_hour.Starter):
+                    if isinstance(job[1], (five_hour.Starter, ManualResume)):
                         try:
                             followup = finish(i, job)
                             if followup is not None:
@@ -543,8 +657,14 @@ def worker():
                             ValueError,
                             sp.SubprocessError,
                         ) as exc:
+                            label = (
+                                "预约续跑"
+                                if isinstance(job[1], ManualResume)
+                                else "开启消息"
+                            )
                             log(
-                                "开启消息结果待确认，5 小时内不重发 · " + str(exc)[:100]
+                                f"{i[-8:]} {label}结果待确认，不重复发送 · "
+                                + str(exc)[:100]
                             )
                     else:
                         finish(i, job)
@@ -562,7 +682,7 @@ def worker():
                     )
                 )
             pending = [r for r in records if r[4] and r[0] not in jobs]
-            if pending and active.is_set():
+            if (pending or plans) and active.is_set():
                 for row in pending:
                     stopped, hint = row[5]
                     if stopped > checked or (hint and checked < hint <= now):
@@ -579,6 +699,7 @@ def worker():
             if now >= nextcheck or refresh.is_set():
                 refresh.clear()
                 checked = now
+                snapshot = None
                 try:
                     response = quota()
                     q = response["rateLimits"]
@@ -615,10 +736,17 @@ def worker():
                         )
                     offline = True
                 events.put(("quota", (windows, allowed, offline)))
-                nextcheck = time.time() + (120 if pending and active.is_set() else 600)
+                nextcheck = time.time() + (
+                    120 if (pending or plans) and active.is_set() else 600
+                )
                 records = list(scan())
                 now = time.time()
                 if response is not None:
+                    try:
+                        snapshot = five_hour.inspect(response)
+                    except (KeyError, ValueError, TypeError):
+                        # Manual reservations require confirmed account and both limits.
+                        snapshot = None
                     alert = notice.observe(response, now)
                     if alert:
                         events.put(("notice", alert))
@@ -626,22 +754,46 @@ def worker():
                         nextcheck = min(nextcheck, notice.due)
                 else:
                     nextcheck = min(nextcheck, now + 60)
+            stopped_turns = {r[0]: r[5] for r in records if r[3] == "已中断" and r[5]}
+            transient = {
+                r[0]
+                for r in records
+                if r[3] in ("记录写入中", "记录不可读", "无本地记录")
+            }
+            for i, plan in list(plans.items()):
+                if i not in transient and stopped_turns.get(i) != plan.turn:
+                    drop_plan(i, plan, "轮次已变化或会话已移出监控")
             rows = []
             for i, title, cwd, state, key, stamp in records:
+                plan = plans.get(i)
                 try:
-                    if key and stamp[0] > checked and active.is_set():
+                    if (
+                        plan
+                        and state == "已中断"
+                        and stamp == plan.turn
+                        and i not in jobs
+                    ):
+                        state, when = schedule_manual(
+                            i, cwd, plan, snapshot, checked, jobs
+                        )
+                        if active.is_set() and plan.reset and checked < plan.reset + 30:
+                            nextcheck = min(nextcheck, plan.reset + 30)
+                    elif key and stamp[0] > checked and active.is_set():
                         nextcheck = 0
                         when = "复查额度"
                     else:
                         state, when = schedule(
                             i, cwd, state, key, stamp, windows, now, jobs, allowed
                         )
+                        if state == "已中断" and stamp:
+                            when = "可预约续跑"
                 except (OSError, ValueError, KeyError, sqlite3.Error) as ex:
                     state, when = "暂未发送", "请查看日志"
                     log(i[-8:] + " 读取或发送失败 " + str(ex)[:110])
                 group = (
                     0
                     if key
+                    or i in plans
                     or i in jobs
                     or state in ("暂未发送", "记录不可读", "额度耗尽 · 缺原日志")
                     else 1
@@ -664,6 +816,7 @@ def worker():
                 events.put(("opening", (owner, owner.status)))
                 nextcheck = min(nextcheck, owner.due)
             rows.sort(key=lambda r: r[0])
+            events.put(("manual", (stopped_turns, snapshot)))
             events.put(("rows", rows))
             if current_watch is not None and current_watch is watch and active.is_set():
                 result = current_watch.check(rows, jobs, readonly, scan)
@@ -709,7 +862,7 @@ def main():
         messagebox.showinfo("续跑助手", "已有一个窗口正在运行")
         return
     root = tk.Tk()
-    root.title("Codex 自动续跑助手 1.5")
+    root.title("Codex 自动续跑助手 1.6")
     root.geometry("968x728")
     root.minsize(810, 620)
     ink, muted, blue, warning = "#15243a", "#52647d", "#155bd5", "#ad461b"
@@ -751,7 +904,7 @@ def main():
     header = panel(root)
     header.pack(fill="x", padx=24, pady=(19, 8))
     label(header, "Codex 自动续跑", 17, ink, True).pack(side="left")
-    label(header, "  1.5", 10, muted).pack(side="left")
+    label(header, "  1.6", 10, muted).pack(side="left")
     mode = label(header, "续跑未开启", 11, warning, True)
     mode.pack(side="left", padx=16)
 
@@ -762,11 +915,13 @@ def main():
             stop_opening()
             mode.config(text="续跑未开启", fg=warning)
             btn.config(text="开始监控")
-            note.config(text="续跑已暂停。已入队或启动的任务仍会执行。")
+            note.config(
+                text="续跑已暂停，预约保留到关闭窗口。已入队或启动的任务仍会执行。"
+            )
             log("已暂停自动发送")
         elif messagebox.askyesno(
             "开启自动续跑",
-            "将自动向因额度耗尽而停止的原会话发送“继续”，包括当前待处理的会话。恢复运行会消耗正常的 Codex 额度。是否开启？",
+            "将向额度耗尽的会话和你已预约的手动中断会话发送“继续”。手动中断只在预约的额度刷新后续跑一次。续跑会消耗 Codex 额度。是否开启？",
             parent=root,
         ):
             refresh.set()
@@ -777,14 +932,14 @@ def main():
             note.config(
                 text="支持多个会话。关闭窗口后停止监控，已入队或启动的任务仍会执行。"
             )
-            log("1.5 已启用自动续跑")
+            log("1.6 已启用自动续跑")
 
     btn = button(header, "开始监控", toggle, True)
     btn.pack(side="right")
     button(header, "刷新额度", refresh.set).pack(side="right", padx=10)
     note = label(
         root,
-        "点击「开始监控」后才会自动续跑。额度刷新提醒可以单独使用。",
+        "手动暂停的会话可选中后点击「刷新后继续」。点击「开始监控」后才会自动续跑。",
         10,
         muted,
     )
@@ -828,7 +983,9 @@ def main():
     def power_result(owner, action, value):
         if owner is not watch or not active.is_set() or not auto_off.get():
             return
-        if action != "wait" and time.monotonic() - value > 3:
+        if action != "wait" and plans:
+            action, value = owner.wait("还有预约续跑的会话")
+        elif action != "wait" and time.monotonic() - value > 3:
             action, value = owner.wait("检查结果已过期")
         if action == "wait":
             when = time.strftime("%H:%M", time.localtime(time.time() + power.INTERVAL))
@@ -1004,6 +1161,7 @@ def main():
         active.clear()
         cancel_power()
         stop_opening()
+        plans.clear()
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", close)
@@ -1060,6 +1218,8 @@ def main():
     status.pack(side="left")
     only = tk.BooleanVar()
     records = {}
+    stopped_turns = {}
+    quota_sample = None
     table = panel(root)
     table.pack(fill="both", expand=True, padx=24)
     style = ttk.Style()
@@ -1104,8 +1264,9 @@ def main():
     def draw():
         wanted = [i for i, row in records.items() if not only.get() or not row[0]]
         current = tree.get_children()
+        keep = tree.selection()
+        follow = bool(keep and tree.bbox(keep[0]))
         if tuple(wanted) != current:
-            keep = tree.selection()
             pos = tree.yview()[0]
             tree.delete(*current)
             for i in wanted:
@@ -1113,6 +1274,8 @@ def main():
             if keep and keep[0] in wanted:
                 tree.selection_set(keep[0])
             tree.yview_moveto(pos)
+            if follow and keep[0] in wanted:
+                tree.see(keep[0])
         for i in wanted:
             group, title, state, when, _, _ = records[i]
             tree.item(
@@ -1130,6 +1293,64 @@ def main():
         sel = tree.selection()
         ready = sel and sel[0] in records and records[sel[0]][2] == "连续失败已暂停"
         unlock.config(state="normal" if ready else "disabled")
+        booked = sel and sel[0] in plans
+        can_book = (
+            sel
+            and sel[0] in stopped_turns
+            and sel[0] in records
+            and records[sel[0]][2] == "已中断"
+        )
+        reserve.config(
+            text="取消预约" if booked else "刷新后继续",
+            state="normal" if booked or can_book else "disabled",
+        )
+
+    def toggle_manual():
+        sel = tree.selection()
+        if not sel or sel[0] not in records:
+            return
+        i = sel[0]
+        plan = plans.get(i)
+        if plan is not None:
+            drop_plan(i, plan, "用户取消")
+            records[i] = (1, records[i][1], "已中断", "可预约续跑", i, None)
+        else:
+            turn = stopped_turns.get(i)
+            if not turn or records[i][2] != "已中断":
+                return
+            if quota_sample is None:
+                refresh.set()
+                messagebox.showwarning(
+                    "暂时无法预约",
+                    "正在重新查询账号和额度，请在额度可读后再预约。",
+                    parent=root,
+                )
+                return
+            plan = ManualResume(
+                turn, quota_sample[0], manual_window(quota_sample, time.time())
+            )
+            when = fmt(plan.reset + 30) if plan.reset else "下次 5 小时额度刷新后"
+            if not messagebox.askyesno(
+                "预约刷新后继续",
+                f"{records[i][1]}（{i[-8:]}）\n\n"
+                f"预计 {when}，确认额度可用后只向这次中断的原会话发送一次“继续”。"
+                "续跑会消耗额度，可能继续执行命令或修改文件。\n\n"
+                "请开启监控并保持窗口打开。手动继续、取消预约或关闭窗口后，预约失效。是否预约？",
+                parent=root,
+            ):
+                return
+            if stopped_turns.get(i) != turn:
+                log(i[-8:] + " 会话状态已变化，未预约")
+                return
+            with send_lock:
+                plans[i] = plan
+            detail = when if active.is_set() else "请开始监控"
+            records[i] = (0, records[i][1], "已预约", detail, i, None)
+            log(f"{i[-8:]} 已预约刷新后继续 · {when}")
+            if watch is not None and watch.deadline is not None:
+                power_result(watch, *watch.wait("还有预约续跑的会话"))
+        draw()
+        refresh.set()
 
     def reset():
         sel = tree.selection()
@@ -1154,6 +1375,9 @@ def main():
     unlock = button(bar, "解除暂停", reset)
     unlock.config(state="disabled")
     unlock.pack(side="right")
+    reserve = button(bar, "刷新后继续", toggle_manual)
+    reserve.config(state="disabled")
+    reserve.pack(side="right", padx=(0, 8))
     tk.Checkbutton(
         bar,
         text="只看待处理",
@@ -1200,6 +1424,7 @@ def main():
                 append(line)
 
     def pump():
+        nonlocal stopped_turns, quota_sample
         while not events.empty():
             kind, v = events.get()
             if kind == "quota":
@@ -1208,6 +1433,8 @@ def main():
                     opening_idle()
             elif kind == "notice":
                 show_notice(v)
+            elif kind == "manual":
+                stopped_turns, quota_sample = v
             elif kind == "opening":
                 owner, detail = v
                 if starter is owner:
@@ -1238,7 +1465,7 @@ def main():
             )
         root.after(250, pump)
 
-    log("1.5 已启动，续跑和内置自动发送默认关闭")
+    log("1.6 已启动，续跑和内置自动发送默认关闭")
     threading.Thread(target=worker, daemon=True).start()
     pump()
     root.mainloop()
